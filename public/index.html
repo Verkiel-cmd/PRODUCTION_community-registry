@@ -193,7 +193,7 @@ function esc(value) {
   const confirmMsg = document.getElementById('confirmMsg');
  
   function loadEntriesFromServer() {
-    fetch('https://production-baranggay-registry.onrender.com/api/entries')
+    fetch('/api/entries')
       .then(response => {
         if (!response.ok) {
           throw new Error('Failed to fetch entries from the server.');
@@ -286,7 +286,7 @@ function esc(value) {
       purok: purok
     };
 
-    csrfFetch('https://production-baranggay-registry.onrender.com/api/entries', {
+    csrfFetch('/api/entries', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'

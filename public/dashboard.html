@@ -879,7 +879,7 @@ And the HTML section header change on line 11:
 
       async function loadEntriesFromServer() {
         try {
-          const response = await csrfFetch('https://production-baranggay-registry.onrender.com/api/entries');
+          const response = await csrfFetch('/api/entries');
           if (!response.ok) throw new Error('Failed to load server data');
           entries = await response.json();
         } catch (error) {
@@ -951,7 +951,7 @@ And the HTML section header change on line 11:
         if (reason) payload.note = reason;
         const token = localStorage.getItem('adminToken');
 
-        csrfFetch(`https://production-baranggay-registry.onrender.com/api/entries/${ref}`, {
+        csrfFetch(`/api/entries/${ref}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json',
                      'Authorization': `Bearer ${token}`
@@ -978,7 +978,7 @@ And the HTML section header change on line 11:
     // Update only the note field of an entry (used by the removed records section)
     function updateNoteOnServer(ref, newNote) {
       const token = localStorage.getItem('adminToken');
-      csrfFetch(`https://production-baranggay-registry.onrender.com/api/entries/${ref}`, {
+      csrfFetch(`/api/entries/${ref}`, {
         method: 'PATCH',
         headers: { 
           'Content-Type': 'application/json',
