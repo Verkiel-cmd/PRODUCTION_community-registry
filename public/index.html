@@ -193,7 +193,7 @@ function esc(value) {
   const confirmMsg = document.getElementById('confirmMsg');
  
   function loadEntriesFromServer() {
-    fetch('/api/entries')
+    csrfFetch('/api/entries')
       .then(response => {
         if (!response.ok) {
           throw new Error('Failed to fetch entries from the server.');
