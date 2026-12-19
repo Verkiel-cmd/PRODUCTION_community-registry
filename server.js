@@ -20,6 +20,27 @@ const DB_URL = process.env.ATLAS_URL;
 mongoose.connect(DB_URL);
 const conn = mongoose.connection;
 
+app.use(express.static('public'));
+app.use(express.json());
+
+const allowedOrigins = [
+    'https://community-registry.netlify.app',
+    'https://production-baranggay-registry.onrender.com',
+];
+
+app.use(cors({
+  origin: function (origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'],
+}));
+
 // ============================================================
 // CORS (CROSS-ORIGIN RESOURCE SHARING) CONFIGURATION
 // ============================================================
@@ -275,24 +296,6 @@ function cleanEntryBody(body = {}) {
 }
 
 const ALLOWED_STATUSES = new Set(['pending', 'progress', 'released', 'urgent', 'removed']);
-
-app.use(express.static('public'));
-app.use(express.json());
-
-const allowedOrigins = [
-    'https://community-registry.netlify.app',
-    'https://production-baranggay-registry.onrender.com',
-];
-
-app.use(cors({
-  origin: function (origin, callback) {
-    if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-    } else {
-      callback(new Error('Not allowed by CORS'));
-    }
-  }
-}))
 
 const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,

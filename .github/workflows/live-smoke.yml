@@ -1,0 +1,22 @@
+name: Live browser smoke
+
+on:
+  schedule:
+    - cron: '0 0 * * *'   # daily, UTC
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: node Scripts/check.js --live
+        env:
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+          API_URL: ${{ vars.API_URL }}
+          SMOKE_NON_EMPTY: '1'

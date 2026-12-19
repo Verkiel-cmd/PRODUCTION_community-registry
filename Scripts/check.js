@@ -221,21 +221,58 @@ function detectProjects() {
 
 const PROJECTS = detectProjects();
 
+const LIVE = process.argv.includes('--live');
+const smokeEnv = { ...readEnv(join(PROJECT_ROOT, '.env')), ...process.env };
+
+// Smart discovery: read the project's own files, no env-name assumptions.
+function discoverLiveUrls() {
+  const files = PROJECTS
+    .map((p) => walkFiles(p.root, ['.md', '.js', '.ts', '.json', '.yml', '.yaml', '.html']))
+    .flat();
+  const text = files.map((f) => {
+    try { return readFileSync(f.path, 'utf8'); } catch { return ''; }
+  }).join('\n');
+
+  const urls = [...text.matchAll(/https?:\/\/[^\s"'`<>)\]}]+/g)]
+    .map((m) => m[0].replace(/[.,;]+$/, ''));
+
+  const apiFromConfig = text
+    .match(/API_URL[\s\S]{0,200}?(https?:\/\/[^\s"'`<>)\]}]+)/i)?.[1] || '';
+  const api = apiFromConfig
+    || urls.find((u) => /onrender\.com|railway\.app|fly\.dev|herokuapp\.com|azurewebsites\.net/i.test(u))
+    || '';
+
+  const demo = text.match(/live\s+demo[\s\S]{0,200}?\((https?:\/\/[^)]+)\)/i)?.[1] || '';
+  const page = demo
+    || urls.find((u) => /netlify\.app|vercel\.app|pages\.dev|github\.io|firebaseapp\.com/i.test(u))
+    || '';
+
+  return { page, api: api.replace(/\/+$/, '') };
+}
+const liveUrls = discoverLiveUrls();
+
 const SMOKE = {
-  pageUrl: process.env.SMOKE_PAGE_URL || (PROJECTS.map((p) => {
-    const v = envValue(p.root, ['FRONTEND_URL', 'SITE_URL']);
-    return /netlify\.app|vercel\.app/.test(v) ? v : '';
-  }).find(Boolean) || ''),
-  apiUrl: process.env.SMOKE_API_URL || (() => {
-    const base = PROJECTS.map((p) => envValue(p.root,
-      ['VITE_API_URL', 'API_URL', 'BACKEND_URL'])).find(Boolean) || '';
-    const path = PROJECTS.map((p) => discoverApiPaths(p.root)[0]).find(Boolean) || '';
-    return base && path ? base.replace(/\/$/, '') + (path.startsWith('/') ? path : '/' + path) : '';
+  pageUrl: smokeEnv.SMOKE_PAGE_URL
+    || liveUrls.page
+    || PROJECTS.map((p) => envValue(p.root, ['FRONTEND_URL', 'SITE_URL'])).find(Boolean)
+    || '',
+  apiUrl: smokeEnv.SMOKE_API_URL || (() => {
+    const base = liveUrls.api
+      || PROJECTS.map((p) =>
+        envValue(p.root, ['VITE_API_URL', 'API_URL', 'BACKEND_URL'])).find(Boolean) || '';
+    const paths = PROJECTS.map((p) => discoverApiPaths(p.root)).find(Boolean) || [];
+    const path = smokeEnv.SMOKE_API_PATH
+      || paths.find((p) => /entries|stats|health/i.test(p))
+      || paths[0]
+      || '';
+    return base && path
+      ? base.replace(/\/$/, '') + (path.startsWith('/') ? path : '/' + path)
+      : '';
   })(),
-  page: process.env.SMOKE_PAGE || '/',
-  nonEmpty: process.env.SMOKE_NON_EMPTY === '1',
-  user: process.env.SMOKE_USER || '',
-  pass: process.env.SMOKE_PASS || '',
+  page: smokeEnv.SMOKE_PAGE || '/',
+  nonEmpty: smokeEnv.SMOKE_NON_EMPTY === '1',
+  user: smokeEnv.SMOKE_USER || '',
+  pass: smokeEnv.SMOKE_PASS || '',
 };
 
 // ============================================================================
@@ -422,7 +459,14 @@ function securityScan() {
 }
 
 async function browserSmoke() {
-  if (!SMOKE.pageUrl || !SMOKE.apiUrl) return; // auto-skipped when nothing discoverable
+  if (!SMOKE.pageUrl || !SMOKE.apiUrl) {
+    if (LIVE) {
+      record('Global: Browser smoke', false, 0, 'failed',
+        'Live mode needs FRONTEND_URL and API_URL in .env (or SMOKE_PAGE_URL / SMOKE_API_URL).');
+      return;
+    }
+    return; // auto-skipped when nothing discoverable
+  }
 
   const started = Date.now();
   let browser, page;
