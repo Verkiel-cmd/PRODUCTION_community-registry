@@ -315,7 +315,7 @@ function esc(value) {
     console.error('Submission error:', error);
     alert('Could not save request. Check server connection.');
   });
-}); loadEntriesFromServer();
+}); window.addEventListener('DOMContentLoaded', loadEntriesFromServer);
     //const ref = `MLY-2026-${String(refCounter++).padStart(4,'0')}`;
     //entries.unshift({ ref, title: description, category, purok, date: formatToday(), status: 'pending' });
     //justAddedRef = ref;
