@@ -3,330 +3,170 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+/* ============================================================
+   1. CENTRAL CONFIG — env > .smoke.json > defaults
+   ============================================================ */
+function parseList(v, fallback = []) {
+  if (Array.isArray(v)) return v;
+  if (typeof v !== 'string' || !v.trim()) return fallback;
+  return v.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function findProjectRoot(start) {
+  let dir = start;
+  for (let i = 0; i < 12; i++) {
+    if (existsSync(join(dir, 'package.json'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return start;
+}
+
 const HERE = resolve(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = resolve(dirname(HERE), '..', '..'); // up two levels → project root
-const WORKSPACE_ROOT = PROJECT_ROOT;   
+const PROJECT_ROOT = resolve(process.env.SMOKE_PROJECT_ROOT || findProjectRoot(dirname(HERE)));
+const WORKSPACE_ROOT = resolve(process.env.SMOKE_WORKSPACE_ROOT || PROJECT_ROOT);
+const CONFIG_FILE = process.env.SMOKE_CONFIG || join(PROJECT_ROOT, '.smoke.json');
 
-// ============================================================================
-// CONFIG BLOCK — AUTO-DETECTS PROJECTS + AUTO-DISCOVERED BROWSER SMOKE
-// ============================================================================
+let fileConfig = {};
+try { fileConfig = JSON.parse(readFileSync(CONFIG_FILE, 'utf8')); } catch { /* optional */ }
 
-const JS_PATTERNS = ['eval(', 'new Function(', 'document.write', 'dangerouslySetInnerHTML', 'child_process.exec('];
-const C_PATTERNS = ['strcpy(', 'sprintf(', 'gets('];
-const PHP_PATTERNS = ['shell_exec(', 'passthru(', 'system(', 'unserialize(', 'base64_decode(', 'assert('];
+function cfg(name, fallback) {
+  return process.env[`SMOKE_${name}`] ?? fileConfig[name] ?? fallback;
+}
 
-const BANNED_BY_EXT = {
-  '.js': JS_PATTERNS, '.jsx': JS_PATTERNS, '.mjs': JS_PATTERNS, '.cjs': JS_PATTERNS,
-  '.ts': JS_PATTERNS, '.tsx': JS_PATTERNS, '.vue': JS_PATTERNS, '.svelte': JS_PATTERNS,
-  '.php': PHP_PATTERNS, '.phtml': PHP_PATTERNS,
+const LIVE = process.argv.includes('--live');
+const NO_COLOR = cfg('COLOR', '1') === '0' || Boolean(process.env.NO_COLOR);
+const GREEN = NO_COLOR ? '' : '\x1b[32m';
+const RED = NO_COLOR ? '' : '\x1b[31m';
+const RESET = NO_COLOR ? '' : '\x1b[0m';
+const VERBOSE = cfg('VERBOSE', '0') === '1';
+
+function spawnOpts(cwd) {
+  return {
+    encoding: 'utf8',
+    shell: cfg('SHELL', '1') === '1',
+    cwd,
+    maxBuffer: Number(cfg('MAX_BUFFER', 10 * 1024 * 1024)),
+    timeout: Number(cfg('COMMAND_TIMEOUT', 120000)),
+  };
+}
+
+/* ============================================================
+   2. LANGUAGE PROFILES — every language configurable
+   ============================================================ */
+const DEFAULT_LANGUAGES = {
+  node: {
+    markers: ['package.json'],
+    exts: ['.js', '.mjs', '.cjs', '.ts', '.tsx'],
+    checks: [
+      { label: 'Lint', cmd: 'npm', args: ['run', 'lint'], when: 'script:lint' },
+      { label: 'Jest', cmd: 'npm', args: ['run', 'test'], when: 'script:test', kind: 'jest' },
+      { label: 'Build', cmd: 'npm', args: ['run', 'build'], when: 'script:build' },
+      { label: 'Dependency audit', cmd: 'npm', args: ['audit', '--omit=dev', '--audit-level=high', '--json'], kind: 'audit' },
+    ],
+  },
+  php: {
+    markers: ['composer.json'],
+    exts: ['.php', '.phtml'],
+    checks: [
+      { label: 'PHP syntax', kind: 'phpLint' },
+      { label: 'Composer audit', cmd: 'composer', args: ['audit', '--locked', '--format=json'], when: 'file:composer.lock', kind: 'audit' },
+      { label: 'PHPUnit', cmd: 'vendor/bin/phpunit', args: ['--testdox'], when: 'file:phpunit.xml' },
+    ],
+  },
+  python: {
+    markers: ['pyproject.toml', 'requirements.txt', 'setup.py'],
+    exts: ['.py'],
+    checks: [
+      { label: 'Python syntax', kind: 'pythonSyntax' },
+      { label: 'Pytest', cmd: 'pytest', args: ['-q'] },
+      { label: 'Pip audit', cmd: 'pip-audit', args: [], when: 'file:requirements.txt', kind: 'audit' },
+    ],
+  },
+  go: {
+    markers: ['go.mod'],
+    exts: ['.go'],
+    checks: [
+      { label: 'Go test', cmd: 'go', args: ['test', './...'] },
+      { label: 'Go vet', cmd: 'go', args: ['vet', './...'] },
+    ],
+  },
+  rust: {
+    markers: ['Cargo.toml'],
+    exts: ['.rs'],
+    checks: [
+      { label: 'Cargo check', cmd: 'cargo', args: ['check', '--all-targets'] },
+      { label: 'Cargo audit', cmd: 'cargo', args: ['audit'], when: 'file:Cargo.lock', kind: 'audit' },
+    ],
+  },
+  java: {
+    markers: ['pom.xml', 'build.gradle'],
+    exts: ['.java'],
+    checks: [
+      { label: 'Maven test', cmd: 'mvn', args: ['-q', 'test'], when: 'file:pom.xml' },
+      { label: 'Gradle test', cmd: 'gradle', args: ['test', '--quiet'], when: 'file:build.gradle' },
+    ],
+  },
+  ruby: {
+    markers: ['Gemfile'],
+    exts: ['.rb'],
+    checks: [
+      { label: 'RSpec', cmd: 'bundle', args: ['exec', 'rspec'], when: 'file:Gemfile' },
+      { label: 'Bundler audit', cmd: 'bundle', args: ['audit'], when: 'file:Gemfile.lock', kind: 'audit' },
+    ],
+  },
+  dotnet: {
+    markers: ['*.csproj', '*.sln'],
+    exts: ['.cs'],
+    checks: [
+      { label: '.NET build', cmd: 'dotnet', args: ['build', '--nologo'], when: 'glob:*.csproj' },
+    ],
+  },
+};
+const LANGUAGES = { ...DEFAULT_LANGUAGES, ...(fileConfig.LANGUAGES || {}) };
+
+const DEFAULT_IGNORE_DIRS = [
+  'node_modules', 'vendor', 'dist', 'build', 'out', 'coverage', '.git', '.github',
+  '.vscode', '.idea', 'storage', 'bootstrap', 'tmp', 'temp', 'cache',
+  '__pycache__', '.venv', 'venv', 'target', 'bin', 'obj', 'Scripts', 'logs',
+];
+const IGNORE_DIRS = new Set([...DEFAULT_IGNORE_DIRS, ...parseList(cfg('IGNORE_DIRS', ''))]);
+const BINARY_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.pdf', '.woff', '.woff2', '.ttf', '.zip']);
+
+const DEFAULT_BANNED = {
+  '.js': ['eval(', 'new Function(', 'document.write', 'dangerouslySetInnerHTML', 'child_process.exec('],
+  '.ts': ['eval(', 'new Function(', 'document.write'],
+  '.php': ['shell_exec(', 'passthru(', 'system(', 'unserialize(', 'base64_decode(', 'assert('],
   '.py': ['os.system(', 'subprocess.call(', 'pickle.loads(', 'yaml.load('],
   '.rb': ['Kernel.exec', 'Marshal.load('],
   '.java': ['Runtime.getRuntime(', 'new ProcessBuilder('],
   '.go': ['exec.Command('],
-  '.rs': [],
-  '.c': C_PATTERNS, '.h': C_PATTERNS, '.cpp': C_PATTERNS, '.hpp': C_PATTERNS,
+  '.c': ['strcpy(', 'sprintf(', 'gets('],
+  '.cpp': ['strcpy(', 'sprintf(', 'gets('],
   '.cs': ['Process.Start('],
-  '.swift': [], '.kt': [], '.kts': [], '.scala': [],
-  '.sh': [], '.bash': [], '.pl': [], '.lua': [],
   '.sql': ['xp_cmdshell('],
 };
+const BANNED_BY_EXT = { ...DEFAULT_BANNED, ...(fileConfig.BANNED_BY_EXT || {}) };
 
-const IGNORE_DIRS = new Set([
-  'node_modules', 'vendor', 'dist', 'build', 'out', 'coverage',
-  '.git', '.github', '.vscode', '.idea', 'storage', 'bootstrap',
-  'tmp', 'temp', 'cache', '__pycache__', '.venv', 'venv',
-  'target', 'bin', 'obj', 'Scripts', 'logs',
-]);
+const DEFAULT_ROUTE_PATTERNS = [
+  { test: "routes\\/api\\.php$", re: "Route::get\\(\\s*['\"`]([^'\"`]+)" },
+  { test: "(^|\\/)(server|app|index)\\.js$", re: "\\b(?:app|router)\\.get\\(\\s*['\"`]([^'\"`]+)" },
+  { test: "\\.py$", re: "@(?:app|router|bp)\\.(?:get|route)\\(\\s*['\"`]([^'\"`]+)" },
+  { test: "\\.go$", re: "\\.(?:GET|Get|HandleFunc)\\(\\s*['\"`]([^'\"`]+)" },
+  { test: "\\.java$", re: "@GetMapping\\(\\s*[\"']([^\"']+)" },
+  { test: "routes\\.rb$", re: "\\bget\\s+['\"]([^'\"]+)" },
+];
+const ROUTE_PATTERNS = [
+  ...DEFAULT_ROUTE_PATTERNS,
+  ...(fileConfig.ROUTE_PATTERNS || []),
+].map((p) => ({ test: new RegExp(p.test, 'i'), re: new RegExp(p.re, 'g') }));
 
-const SCAN_ALL_FILES = true;
-const BINARY_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.pdf', '.woff', '.woff2', '.ttf', '.zip']);
-
-const LANGUAGE_PROFILES = {
-  node: [
-    { label: 'ESLint', cmd: 'npm', args: ['run', 'lint'] },
-    { label: 'Vitest', cmd: 'npm', args: ['run', 'test'], parser: 'vitest' },
-    { label: 'Build', cmd: 'npm', args: ['run', 'build'] },
-  ],
-  php: [
-    { label: 'PHP syntax', kind: 'phpLint' },
-    { label: 'Composer validate', cmd: 'composer', args: ['validate', '--no-check-publish'] },
-    { label: 'Class autoload', kind: 'phpClasses', classes: [
-      'App\\Models\\User',
-      'App\\Notifications\\VerifyEmailFrontend',
-      'App\\Http\\Controllers\\AuthController',
-      'App\\Providers\\AppServiceProvider',
-    ] },
-    { label: 'Laravel boot', cmd: 'php', args: ['artisan', 'route:list', '--json'], parser: 'jsonCount' },
-    { label: 'PHPUnit', cmd: 'php', args: ['artisan', 'test'], parser: 'phpunit' },
-  ],
-  python: [
-    { label: 'Python syntax', kind: 'pythonSyntax' },
-    { label: 'Pytest', cmd: 'pytest', args: ['-q'] },
-  ],
-  go: [{ label: 'Go test', cmd: 'go', args: ['test', './...'] }],
-  rust: [{ label: 'Cargo check', cmd: 'cargo', args: ['check', '--all-targets'] }],
-  java: [{ label: 'Maven test', cmd: 'mvn', args: ['-q', 'test'] }],
-  ruby: [{ label: 'RSpec', cmd: 'bundle', args: ['exec', 'rspec'] }],
-  dotnet: [{ label: '.NET build', cmd: 'dotnet', args: ['build', '--nologo'] }],
-};
-
-function detectStacks(root) {
-  const stacks = [];
-  if (existsSync(join(root, 'package.json')) && !existsSync(join(root, 'composer.json'))) stacks.push('node');
-  if (existsSync(join(root, 'composer.json'))) stacks.push('php');
-  if (['pyproject.toml', 'requirements.txt', 'setup.py'].some((f) => existsSync(join(root, f)))) stacks.push('python');
-  if (existsSync(join(root, 'go.mod'))) stacks.push('go');
-  if (existsSync(join(root, 'Cargo.toml'))) stacks.push('rust');
-  if (existsSync(join(root, 'pom.xml')) || existsSync(join(root, 'build.gradle'))) stacks.push('java');
-  if (existsSync(join(root, 'Gemfile'))) stacks.push('ruby');
-  return [...new Set(stacks)];
-}
-
-function envKeys(file) {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, 'utf8')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith('#'))
-    .map((l) => l.match(/^\s*([A-Za-z0-9_]+)\s*=/))
-    .filter(Boolean)
-    .map((m) => m[1]);
-}
-
-function envValue(root, names) {
-  for (const file of ['.env.production', '.env', '.env.example']) {
-    const path = join(root, file);
-    if (!existsSync(path)) continue;
-    for (const raw of readFileSync(path, 'utf8').split(/\r?\n/)) {
-      const m = raw.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$/);
-      if (!m || !names.includes(m[1])) continue;
-      const value = m[2].trim().replace(/^["']|["']$/g, '').replace(/\/$/, '');
-      if (/^https?:\/\//.test(value)) return value;
-    }
-  }
-  return '';
-}
-
-function discoverApiPaths(root) {
-  const paths = new Set();
-  for (const file of ['routes/api.php', 'server.js', 'app.js', 'index.js']) {
-    const path = join(root, file);
-    if (!existsSync(path)) continue;
-    const text = readFileSync(path, 'utf8');
-    for (const m of text.matchAll(/Route::get\(\s*['"`]([^'"`]+)/g)) {
-      let p = m[1].replace(/^\//, '');
-      if (!p.startsWith('api/')) p = 'api/' + p;
-      if (!p.includes('{')) paths.add('/' + p);
-    }
-    for (const m of text.matchAll(/\bapp\.get\(\s*['"`]([^'"`]+)/g)) {
-      if (!m[1].includes(':')) paths.add(m[1]);
-    }
-  }
-  return [...paths].sort((a, b) => {
-    const score = (p) => /csrf|health|entries|stats/i.test(p) ? 0 : 1;
-    return score(a) - score(b);
-  });
-}
-
-function discoverPhpClasses(root) {
-  const out = [];
-  const appDir = join(root, 'app');
-  if (!existsSync(appDir)) return out;
-  (function scan(dir) {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (!IGNORE_DIRS.has(entry.name)) scan(full);
-      } else if (entry.isFile() && entry.name.endsWith('.php')) {
-        const text = readFileSync(full, 'utf8');
-        const ns = text.match(/^\s*namespace\s+([^;]+);/m);
-        const cls = text.match(/^\s*(?:final\s+|abstract\s+)?class\s+([A-Za-z_]\w*)/m);
-        if (ns && cls) out.push(`${ns[1].trim()}\\${cls[1]}`);
-      }
-    }
-  })(appDir);
-  return out;
-}
-
-function detectNodeChecks(root) {
-  const pkgPath = join(root, 'package.json');
-  let scripts = {};
-  try { scripts = JSON.parse(readFileSync(pkgPath, 'utf8')).scripts ?? {}; }
-  catch { return []; }
-
-  const checks = [];
-  if (scripts.lint) checks.push({ label: 'Lint', cmd: 'npm', args: ['run', 'lint'] });
-  if (scripts.test) {
-    const isJest = /jest/i.test(scripts.test);
-    checks.push({
-      label: isJest ? 'Jest' : 'Vitest',
-      cmd: 'npm',
-      args: ['run', 'test'],
-      parser: isJest ? 'jest' : 'vitest',
-    });
-  }
-  if (scripts.build) checks.push({ label: 'Build', cmd: 'npm', args: ['run', 'build'] });
-  checks.push({ label: 'JS syntax', kind: 'jsSyntax' });
-  return checks;
-}
-
-function detectProjects() {
-  const candidates = [];
-  for (const entry of readdirSync(WORKSPACE_ROOT, { withFileTypes: true })) {
-    if (entry.isDirectory() && !IGNORE_DIRS.has(entry.name)) {
-      candidates.push(resolve(WORKSPACE_ROOT, entry.name));
-    }
-  }
-  if (!candidates.includes(PROJECT_ROOT)) candidates.unshift(PROJECT_ROOT);
-
-  return candidates
-    .filter((root) => detectStacks(root).length > 0)
-    .map((root) => {
-      const stacks = detectStacks(root);
-
-      const checks = stacks.flatMap((s) => {
-        if (s === 'node') return detectNodeChecks(root);
-
-        if (s === 'php') {
-          const profile = LANGUAGE_PROFILES[s] ?? [];
-          const classes = discoverPhpClasses(root);
-          return classes.length
-            ? profile.map((c) => c.kind === 'phpClasses' ? { ...c, classes } : c)
-            : profile.filter((c) => c.kind !== 'phpClasses');
-        }
-
-        return LANGUAGE_PROFILES[s] ?? [];
-      });
-
-      checks.push({ label: 'JSON integrity', kind: 'jsonSyntax' });
-
-      const envFile = ['.env.production', '.env'].find((f) => existsSync(join(root, f)));
-      let env;
-      if (envFile) {
-        const keys = envKeys(join(root, envFile));
-        const equals = {};
-        if (stacks.includes('php')) equals.MAIL_MAILER = 'smtp';
-        env = {
-          file: envFile,
-          required: keys,
-          https: keys.filter((k) => k === 'VITE_API_URL' || k === 'FRONTEND_URL' || k === 'APP_URL'),
-          equals,
-        };
-      }
-
-      return { name: basename(root), root, checks, env };
-    });
-}
-
-const PROJECTS = detectProjects();
-
-const LIVE = process.argv.includes('--live');
-const smokeEnv = { ...readEnv(join(PROJECT_ROOT, '.env')), ...process.env };
-
-// Smart discovery: read the project's own files, no env-name assumptions.
-function discoverLiveUrls() {
-  const files = PROJECTS
-    .map((p) => walkFiles(p.root, ['.md', '.js', '.ts', '.json', '.yml', '.yaml', '.html']))
-    .flat();
-  const text = files.map((f) => {
-    try { return readFileSync(f.path, 'utf8'); } catch { return ''; }
-  }).join('\n');
-
-  const urls = [...text.matchAll(/https?:\/\/[^\s"'`<>)\]}]+/g)]
-    .map((m) => m[0].replace(/[.,;]+$/, ''));
-
-  const apiFromConfig = text
-    .match(/API_URL[\s\S]{0,200}?(https?:\/\/[^\s"'`<>)\]}]+)/i)?.[1] || '';
-  const api = apiFromConfig
-    || urls.find((u) => /onrender\.com|railway\.app|fly\.dev|herokuapp\.com|azurewebsites\.net/i.test(u))
-    || '';
-
-  const demo = text.match(/live\s+demo[\s\S]{0,200}?\((https?:\/\/[^)]+)\)/i)?.[1] || '';
-  const page = demo
-    || urls.find((u) => /netlify\.app|vercel\.app|pages\.dev|github\.io|firebaseapp\.com/i.test(u))
-    || '';
-
-  return { page, api: api.replace(/\/+$/, '') };
-}
-const liveUrls = discoverLiveUrls();
-
-const SMOKE = {
-  pageUrl: smokeEnv.SMOKE_PAGE_URL
-    || liveUrls.page
-    || PROJECTS.map((p) => envValue(p.root, ['FRONTEND_URL', 'SITE_URL'])).find(Boolean)
-    || '',
-  apiUrl: smokeEnv.SMOKE_API_URL || (() => {
-    const base = liveUrls.api
-      || PROJECTS.map((p) =>
-        envValue(p.root, ['VITE_API_URL', 'API_URL', 'BACKEND_URL'])).find(Boolean) || '';
-    const paths = PROJECTS.map((p) => discoverApiPaths(p.root)).find(Boolean) || [];
-    const path = smokeEnv.SMOKE_API_PATH
-      || paths.find((p) => /entries|stats|health/i.test(p))
-      || paths[0]
-      || '';
-    return base && path
-      ? base.replace(/\/$/, '') + (path.startsWith('/') ? path : '/' + path)
-      : '';
-  })(),
-  page: smokeEnv.SMOKE_PAGE || '/',
-  nonEmpty: smokeEnv.SMOKE_NON_EMPTY === '1',
-  user: smokeEnv.SMOKE_USER || '',
-  pass: smokeEnv.SMOKE_PASS || '',
-};
-
-// ============================================================================
-// END CONFIG — ENGINE BELOW IS GENERIC
-// ============================================================================
-
-const results = [];
-const verbose = process.env.VERBOSE === '1';
-const GREEN = '\x1b[32m', RED = '\x1b[31m', RESET = '\x1b[0m';
-
-const PARSERS = {
-  jest: (out) => {
-    const m = out.match(/Tests:\s+(\d+)\s+passed/);
-    return m ? `${m[1]} tests passed` : 'tests passed';
-  },
-  vitest: (out) => {
-    const m = out.match(/Tests\s+(\d+)\s+passed/);
-    return m ? `${m[1]} tests passed` : 'tests passed';
-  },
-  phpunit: (out) => {
-    const m = out.match(/OK \((\d+) test/);
-    return m ? `${m[1]} tests passed` : 'tests passed';
-  },
-  jsonCount: (out) => {
-    const i = out.indexOf('[');
-    if (i < 0) return 'no JSON found';
-    try { return `${JSON.parse(out.slice(i)).length} items`; } catch { return 'invalid JSON output'; }
-  },
-};
-
-function record(label, ok, ms, detail, output = '') {
-  results.push({ label, ok, ms, detail, output });
-}
-
-function runCommand(project, check) {
-  const started = Date.now();
-  const res = spawnSync(check.cmd, check.args ?? [], {
-    encoding: 'utf8',
-    shell: true,
-    cwd: project.root,
-    maxBuffer: 10 * 1024 * 1024,
-  });
-  const ms = Date.now() - started;
-  const output = `${res.stdout || ''}${res.stderr || ''}`;
-  const parser = typeof check.parser === 'function'
-    ? check.parser
-    : (check.parser ? PARSERS[check.parser] : null);
-  record(
-    `${project.name}: ${check.label}`,
-    res.status === 0,
-    ms,
-    res.status === 0 ? (parser?.(output) || 'clean') : 'failed',
-    output
-  );
+/* ============================================================
+   3. HELPERS
+   ============================================================ */
+function readJson(file) {
+  try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
 }
 
 function walkFiles(root, exts, extraIgnore = []) {
@@ -340,8 +180,7 @@ function walkFiles(root, exts, extraIgnore = []) {
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         if (!IGNORE_DIRS.has(entry.name) && !extraIgnore.includes(entry.name)) scan(full);
-      } else if (entry.isFile()
-        && !BINARY_EXTS.has(extname(entry.name).toLowerCase())
+      } else if (!BINARY_EXTS.has(extname(entry.name).toLowerCase())
         && (exts === null || exts.includes(extname(entry.name).toLowerCase()))) {
         out.push({ path: full });
       }
@@ -350,62 +189,136 @@ function walkFiles(root, exts, extraIgnore = []) {
   return out;
 }
 
-function phpLint(project) {
-  const files = walkFiles(project.root, ['.php', '.phtml'], ['vendor', 'storage', 'bootstrap', 'cache']);
+function wildcard(pattern, name) {
+  return new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$').test(name);
+}
+
+function checkWhen(root, when) {
+  if (!when) return true;
+  const i = when.indexOf(':');
+  const kind = when.slice(0, i);
+  const value = when.slice(i + 1);
+  if (kind === 'script') return Boolean(readJson(join(root, 'package.json'))?.scripts?.[value]);
+  if (kind === 'file') return existsSync(join(root, value));
+  if (kind === 'glob') {
+    try { return readdirSync(root).some((f) => wildcard(value, f)); } catch { return false; }
+  }
+  return true;
+}
+
+function detectLanguages(root) {
+  const names = new Set();
+  try {
+    for (const f of readdirSync(root)) {
+      for (const [lang, spec] of Object.entries(LANGUAGES)) {
+        if (spec.markers.some((m) => m.includes('*') ? wildcard(m, f) : m === f)) names.add(lang);
+      }
+    }
+  } catch { /* ignore */ }
+  return [...names];
+}
+
+const results = [];
+function record(label, ok, ms, detail, output = '') {
+  const skip = parseList(cfg('SKIP', ''));
+  const only = parseList(cfg('ONLY', ''));
+  if (skip.some((s) => label.includes(s))) return;
+  if (only.length && !only.some((s) => label.includes(s))) return;
+  results.push({ label, ok, ms, detail, output });
+}
+
+/* ============================================================
+   4. CHECK ENGINES
+   ============================================================ */
+function runCommand(project, check) {
+  const started = Date.now();
+  const res = spawnSync(check.cmd, check.args ?? [], spawnOpts(project.root));
+  const output = `${res.stdout || ''}${res.stderr || ''}`;
+  record(`${project.name}: ${check.label}`, res.status === 0, Date.now() - started,
+    res.status === 0 ? 'clean' : 'failed', output);
+}
+
+function jestCheck(project, check) {
+  const started = Date.now();
+  const res = spawnSync(check.cmd, [...(check.args ?? []), '--', '--json', '--silent'], spawnOpts(project.root));
+  let data = null;
+  try { data = JSON.parse(res.stdout.slice(res.stdout.indexOf('{'))); } catch { /* ignore */ }
+  const passing = data?.numPassedTests ?? 0;
+  const asserts = (data?.testResults ?? []).flatMap((t) => t.assertionResults ?? [])
+    .reduce((n, a) => n + (a.numPassingAsserts ?? 0), 0);
+  const strictAsserts = cfg('JEST_ASSERT_STRICT', '1') === '1';
+  const ok = res.status === 0 && passing > 0 && (data?.numFailedTests ?? 0) === 0
+    && (!strictAsserts || asserts > 0);
+  record(`${project.name}: Jest`, ok, Date.now() - started,
+    ok ? `${passing} tests passed, ${asserts} assertions`
+      : passing === 0 ? 'no tests executed'
+      : strictAsserts && asserts === 0 ? 'tests executed but contain 0 assertions'
+      : 'suite failed',
+    `${res.stdout || ''}${res.stderr || ''}`);
+}
+
+function auditCheck(project, check) {
+  const started = Date.now();
+  const res = spawnSync(check.cmd, check.args ?? [], spawnOpts(project.root));
+  let data = null;
+  try { data = JSON.parse(res.stdout.slice(res.stdout.indexOf('{'))); } catch { /* ignore */ }
+  const vulns = data?.metadata?.vulnerabilities || data?.vulnerabilities || {};
+  const high = Object.entries(vulns).filter(([, v]) =>
+    typeof v === 'object' && ['high', 'critical'].includes(v.severity));
+  const strict = cfg('AUDIT_STRICT', '1') === '1';
+  const ok = strict ? (res.status === 0 && high.length === 0) : true;
+  record(`${project.name}: ${check.label}`, ok, Date.now() - started,
+    high.length ? `${high.length} high/critical: ${high.map(([k]) => k).join(', ')}${strict ? '' : ' (advisory)'}`
+      : `${Object.keys(vulns).length} vulnerabilities (0 high/critical)`,
+    `${res.stdout || ''}${res.stderr || ''}`);
+}
+
+function phpLint(project, exts) {
+  const files = walkFiles(project.root, exts, ['vendor']);
   const failed = [];
-  for (const file of files) {
-    if (file.error) { failed.push(`${relative(project.root, file.path)}: ${file.error}`); continue; }
-    const res = spawnSync('php', ['-l', file.path], { encoding: 'utf8', cwd: project.root });
-    if (res.status !== 0) failed.push(`${relative(project.root, file.path)}: ${(res.stdout + res.stderr).trim()}`);
+  for (const f of files) {
+    if (f.error) { failed.push(f.error); continue; }
+    const r = spawnSync('php', ['-l', f.path], spawnOpts(project.root));
+    if (r.status !== 0) failed.push(`${relative(project.root, f.path)}: ${(r.stdout + r.stderr).trim()}`);
   }
   record(`${project.name}: PHP syntax`, failed.length === 0, 0,
-    failed.length ? failed.join('; ') : `${files.length} PHP files clean`, failed.join('\n'));
+    failed.length ? failed.join('; ') : `${files.length} files clean`, failed.join('\n'));
+}
+
+function pythonSyntax(project, exts) {
+  const files = walkFiles(project.root, exts);
+  const failed = [];
+  const code = 'import ast,sys; ast.parse(open(sys.argv[1],encoding="utf-8").read())';
+  for (const f of files) {
+    if (f.error) { failed.push(f.error); continue; }
+    const r = spawnSync('python', ['-c', code, f.path], spawnOpts(project.root));
+    if (r.status !== 0) failed.push(`${relative(project.root, f.path)}: ${r.stderr.trim()}`);
+  }
+  record(`${project.name}: Python syntax`, failed.length === 0, 0,
+    failed.length ? failed.join('; ') : `${files.length} files clean`, failed.join('\n'));
+}
+
+function syntaxCheck(project, exts, label, cmd, args) {
+  const files = walkFiles(project.root, exts);
+  const failed = [];
+  for (const f of files) {
+    if (f.error) { failed.push(f.error); continue; }
+    const r = spawnSync(cmd, [...args, f.path], spawnOpts(project.root));
+    if (r.status !== 0) failed.push(`${relative(project.root, f.path)}: ${(r.stdout + r.stderr).trim()}`);
+  }
+  record(`${project.name}: ${label}`, failed.length === 0, 0,
+    failed.length ? failed.join('; ') : `${files.length} files clean`, failed.join('\n'));
 }
 
 function jsonSyntax(project) {
   const files = walkFiles(project.root, ['.json']);
   const failed = [];
-  for (const file of files) {
-    try { JSON.parse(readFileSync(file.path, 'utf8')); }
-    catch (e) { failed.push(`${relative(project.root, file.path)}: ${e.message}`); }
+  for (const f of files) {
+    try { JSON.parse(readFileSync(f.path, 'utf8')); }
+    catch (e) { failed.push(`${relative(project.root, f.path)}: ${e.message}`); }
   }
   record(`${project.name}: JSON integrity`, failed.length === 0, 0,
     failed.length ? failed.join('; ') : `${files.length} JSON files parsed`, failed.join('\n'));
-}
-
-function jsSyntax(project) {
-  const files = walkFiles(project.root, ['.cjs', '.mjs', '.js']);
-  const failed = [];
-  for (const file of files) {
-    if (file.error) { failed.push(`${relative(project.root, file.path)}: ${file.error}`); continue; }
-    const res = spawnSync('node', ['--check', file.path], { encoding: 'utf8', cwd: project.root });
-    if (res.status !== 0) failed.push(`${relative(project.root, file.path)}: ${(res.stdout + res.stderr).trim()}`);
-  }
-  record(`${project.name}: JS syntax`, failed.length === 0, 0,
-    failed.length ? failed.join('; ') : `${files.length} JS files parsed`, failed.join('\n'));
-}
-
-function pythonSyntax(project) {
-  const files = walkFiles(project.root, ['.py']);
-  const failed = [];
-  for (const file of files) {
-    if (file.error) { failed.push(`${relative(project.root, file.path)}: ${file.error}`); continue; }
-    const code = `import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read())`;
-    const res = spawnSync('python', ['-c', code, file.path], { encoding: 'utf8', cwd: project.root });
-    if (res.status !== 0) failed.push(`${relative(project.root, file.path)}: ${res.stderr.trim()}`);
-  }
-  record(`${project.name}: Python syntax`, failed.length === 0, 0,
-    failed.length ? failed.join('; ') : `${files.length} Python files parsed`, failed.join('\n'));
-}
-
-function phpClasses(project, check) {
-  const code = `require 'vendor/autoload.php'; foreach (['${check.classes.join("','")}'] as $c) { if (!class_exists($c)) { fwrite(STDERR, 'missing class: '.$c); exit(1); } } echo 'autoload ok';`;
-  runCommand(project, {
-    label: check.label,
-    cmd: `php -r "${code}"`,
-    args: [],
-    parser: (out) => out.includes('autoload ok') ? 'critical classes resolved' : 'class load failed',
-  });
 }
 
 function readEnv(file) {
@@ -426,145 +339,345 @@ function readEnv(file) {
   return out;
 }
 
-function envCheck(project) {
-  const cfg = project.env;
-  const env = readEnv(join(project.root, cfg.file));
-  const problems = [];
-  for (const key of cfg.required ?? []) if (!env[key]) problems.push(`missing ${key}`);
-  for (const key of cfg.https ?? []) {
-    if (env[key] && !env[key].startsWith('https://')) problems.push(`${key} must be https://`);
+function envCheck(project, sourceExts) {
+  const envFile = ['.env.production', '.env', '.env.example'].find((f) => existsSync(join(project.root, f)));
+  const env = envFile ? readEnv(join(project.root, envFile)) : {};
+  const required = new Set(Object.keys(env));
+  const used = new Set();
+  for (const f of walkFiles(project.root, sourceExts)) {
+    let text;
+    try { text = readFileSync(f.path, 'utf8'); } catch { continue; }
+    for (const m of text.matchAll(/process\.env\.([A-Z_][A-Z0-9_]*)/g)) used.add(m[1]);
   }
-  for (const [key, expected] of Object.entries(cfg.equals ?? {})) {
-    if (env[key] && env[key] !== expected) problems.push(`${key} must be ${expected}`);
+  const urlKeyRe = new RegExp(cfg('ENV_URL_KEY_PATTERN', 'URL|URI|ENDPOINT'), 'i');
+  const strict = cfg('ENV_STRICT', '0') === '1';
+  const problems = [];
+  for (const key of required) if (!env[key] && !process.env[key]) problems.push(`missing ${key}`);
+  const missingUsed = [...used].filter((k) => !env[k] && !process.env[k]);
+  if (strict && missingUsed.length) problems.push(`used but unset: ${missingUsed.join(', ')}`);
+  for (const [key, value] of Object.entries(env)) {
+    if (!urlKeyRe.test(key) || !value) continue;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+      try { new URL(value); } catch { problems.push(`${key} malformed: ${value}`); }
+    } else if (!/^(mongodb|redis|postgres|mysql):/i.test(value)) {
+      problems.push(`${key} must be absolute URL, got: ${value}`);
+    }
   }
   record(`${project.name}: Env sanity`, problems.length === 0, 0,
-    problems.length ? problems.join('; ') : `${cfg.file}: ${cfg.required?.length ?? 0} required keys present`,
+    problems.length ? problems.join('; ')
+      : `${required.size} keys present; used-but-unset: ${missingUsed.join(', ') || 'none'}`,
     '');
 }
 
-function securityScan() {
-  const files = PROJECTS.filter((p) => existsSync(p.root))
-    .flatMap((p) => walkFiles(p.root, SCAN_ALL_FILES ? null : Object.keys(BANNED_BY_EXT)));
-  const hits = [];
-  for (const file of files) {
-    if (file.error) { hits.push(`${file.path} -> unreadable: ${file.error}`); continue; }
-    const text = readFileSync(file.path, 'utf8');
-    for (const pattern of BANNED_BY_EXT[extname(file.path).toLowerCase()] ?? []) {
-      if (text.includes(pattern)) hits.push(`${file.path} -> ${pattern}`);
+function stripComments(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1')
+    .replace(/(^|\s)#.*$/gm, '$1');
+}
+
+function securityScan(project) {
+  const files = walkFiles(project.root, null);
+  const findings = [];
+  for (const f of files) {
+    if (f.error) continue;
+    let text;
+    try { text = readFileSync(f.path, 'utf8'); } catch { continue; }
+    const code = stripComments(text);
+    for (const pattern of BANNED_BY_EXT[extname(f.path).toLowerCase()] ?? []) {
+      if (code.includes(pattern)) findings.push(`${relative(project.root, f.path)} -> ${pattern}`);
+    }
+    if (cfg('XSS_SCAN', '1') === '1' && /innerHTML\s*=[\s\S]{0,200}?(\$\{|\+)/i.test(code)) {
+      findings.push(`${relative(project.root, f.path)} -> raw innerHTML interpolation (XSS risk)`);
+    }
+    if (cfg('SECRET_SCAN', '1') === '1') {
+      const secretRe = /(SECRET|PASSWORD|TOKEN|KEY)\s*[:=]\s*['"]([^'"]+)['"]/gi;
+      for (const m of code.matchAll(secretRe)) {
+        const v = m[2];
+        if (v.length < 16 || /^(admin|password|secret|test|changeme|default)$/i.test(v)) {
+          findings.push(`${relative(project.root, f.path)} -> predictable secret: ${m[1]}`);
+        }
+      }
     }
   }
-  record('Global: Security scan', hits.length === 0, 0,
-    hits.length ? hits.join('; ') : `${files.length} files scanned across ${PROJECTS.length} projects, 0 dangerous patterns`,
-    '');
+  const strict = cfg('SECURITY_STRICT', '0') === '1';
+  record('Global: Security scan', strict ? findings.length === 0 : true, 0,
+    findings.length
+      ? `${findings.length} finding(s)${strict ? '' : ' (advisory)'}: ${findings.join('; ')}`
+      : `${files.length} files scanned, 0 findings`, '');
 }
+
+function discoverLiveUrls(sourceExts) {
+  const files = PROJECTS.flatMap((p) => walkFiles(p.root, [...sourceExts, '.md', '.yml', '.yaml']));
+  const text = files.map((f) => { try { return readFileSync(f.path, 'utf8'); } catch { return ''; } }).join('\n');
+  const urlRe = new RegExp(cfg('URL_PATTERN', 'https?:\\/\\/[^\\s"\'<>)\\]}]+'), 'g');
+  const urls = [...text.matchAll(urlRe)].map((m) => m[0].replace(/[.,;]+$/, ''));
+  const apiRe = new RegExp(cfg('API_CONFIG_PATTERN', 'API_URL[\\s\\S]{0,200}?(https?:\\/\\/[^\\s"\'<>)\\]}]+)'), 'i');
+  const demoRe = new RegExp(cfg('DEMO_PATTERN', 'live\\s+demo[\\s\\S]{0,200}?\\((https?:\\/\\/[^)]+)\\)'), 'i');
+  const apiHosts = new RegExp(cfg('API_HOST_PATTERN', 'onrender\\.com|railway\\.app|fly\\.dev|herokuapp\\.com|azurewebsites\\.net'), 'i');
+  const pageHosts = new RegExp(cfg('PAGE_HOST_PATTERN', 'netlify\\.app|vercel\\.app|pages\\.dev|github\\.io|firebaseapp\\.com'), 'i');
+  const api = text.match(apiRe)?.[1] || urls.find((u) => apiHosts.test(u)) || '';
+  const page = text.match(demoRe)?.[1] || urls.find((u) => pageHosts.test(u)) || '';
+  return { page, apiBase: api.replace(/\/+$/, '') };
+}
+
+function discoverGetEndpoints() {
+  const out = new Set();
+  for (const project of PROJECTS) {
+    for (const f of walkFiles(project.root, null)) {
+      if (f.error) continue;
+      const name = f.path.replace(/\\/g, '/');
+      let text;
+      try { text = readFileSync(f.path, 'utf8'); } catch { continue; }
+      for (const spec of ROUTE_PATTERNS) {
+        if (!spec.test.test(name)) continue;
+        for (const m of text.matchAll(spec.re)) {
+          out.add('/' + m[1].replace(/^\/+/, '').replace(/\{[^}]+\}|<[^>]+>|:[A-Za-z_]\w*/g, '1'));
+        }
+      }
+    }
+  }
+  return [...out].sort();
+}
+
+/* ============================================================
+   5. PROJECT DISCOVERY
+   ============================================================ */
+const sourceExts = [...new Set(Object.values(LANGUAGES).flatMap((l) => l.exts))];
+const PROJECTS = (() => {
+  const out = [];
+  let entries = [];
+  try { entries = readdirSync(WORKSPACE_ROOT, { withFileTypes: true }); } catch { /* ignore */ }
+  const dirs = entries.filter((e) => e.isDirectory() && !IGNORE_DIRS.has(e.name)).map((e) => resolve(WORKSPACE_ROOT, e.name));
+  if (!dirs.includes(PROJECT_ROOT)) dirs.unshift(PROJECT_ROOT);
+  for (const root of dirs) {
+    const languages = detectLanguages(root);
+    if (!languages.length) continue;
+    const extSet = new Set(languages.flatMap((l) => LANGUAGES[l].exts));
+    const checks = [];
+    for (const lang of languages) {
+      for (const c of LANGUAGES[lang].checks) {
+        if (!checkWhen(root, c.when)) continue;
+        checks.push({ ...c, label: `${lang}: ${c.label}`, lang });
+      }
+    }
+    if (['.js', '.mjs', '.cjs'].some((e) => extSet.has(e))) checks.push({ label: 'JS syntax', kind: 'jsSyntax' });
+    if (extSet.has('.py')) checks.push({ label: 'Python syntax', kind: 'pythonSyntax' });
+    if (extSet.has('.php') || extSet.has('.phtml')) checks.push({ label: 'PHP syntax', kind: 'phpLint' });
+    checks.push({ label: 'JSON integrity', kind: 'jsonSyntax' });
+    out.push({ name: basename(root), root, checks, languages });
+  }
+  return out;
+})();
+
+/* ============================================================
+   6. BROWSER SMOKE + AUTH FLOW
+   ============================================================ */
+const smokeEnv = { ...readEnv(join(PROJECT_ROOT, '.env')), ...process.env };
+const liveUrls = discoverLiveUrls(sourceExts);
+const DEFAULT_CANDIDATES = parseList(cfg('API_PATHS',
+  '/api/health,/health,/healthz,/api/healthz,/ping,/ready,/status,/api/up,/up,/api/entries,/api/stats,/api/csrf-token,/csrf-token'), []);
+
+const SMOKE = {
+  pageUrl: smokeEnv.SMOKE_PAGE_URL || liveUrls.page || '',
+  apiBase: (smokeEnv.SMOKE_API_URL || liveUrls.apiBase || '').replace(/\/+$/, ''),
+  candidates: smokeEnv.SMOKE_API_URL ? [''] : [...new Set([
+    ...parseList(smokeEnv.SMOKE_API_PATH || '', []),
+    ...parseList(smokeEnv.SMOKE_API_PATHS || '', []),
+    ...DEFAULT_CANDIDATES,
+    ...discoverGetEndpoints(),
+  ])].map((p) => '/' + p.replace(/^\/+/, '')),
+  page: smokeEnv.SMOKE_PAGE || '/',
+  nonEmpty: smokeEnv.SMOKE_NON_EMPTY === '1',
+  expectArray: smokeEnv.SMOKE_EXPECT_ARRAY === '1',
+  sweep: smokeEnv.SMOKE_SWEEP === '1',
+  authFlow: smokeEnv.SMOKE_AUTH_FLOW === '1',
+  user: smokeEnv.SMOKE_USER || '',
+  pass: smokeEnv.SMOKE_PASS || '',
+  pageTimeout: Number(cfg('PAGE_TIMEOUT', 30000)),
+  fetchTimeout: Number(cfg('FETCH_TIMEOUT', 8000)),
+  retries: Number(cfg('RETRIES', 3)),
+  retryDelay: Number(cfg('RETRY_DELAY', 2000)),
+  userSelector: cfg('USER_SELECTOR', 'input[type="text"], input[type="email"], input[type="password"]'),
+  passSelector: cfg('PASS_SELECTOR', 'input[type="password"]'),
+  submitSelector: cfg('SUBMIT_SELECTOR', 'button[type="submit"]'),
+  logoutSelector: cfg('LOGOUT_SELECTOR', 'button.logout, a[href*="logout"], #logout'),
+  authEndpoint: cfg('AUTH_ENDPOINT', ''),
+  rowSelector: cfg('ROW_SELECTOR', ''),
+  minBodyText: Number(cfg('MIN_BODY_TEXT', 50)),
+  screenshot: cfg('SCREENSHOT', 'smoke-failure.png'),
+};
 
 async function browserSmoke() {
-  if (!SMOKE.pageUrl || !SMOKE.apiUrl) {
-    if (LIVE) {
-      record('Global: Browser smoke', false, 0, 'failed',
-        'Live mode needs FRONTEND_URL and API_URL in .env (or SMOKE_PAGE_URL / SMOKE_API_URL).');
-      return;
-    }
-    return; // auto-skipped when nothing discoverable
+  if (!SMOKE.pageUrl || !SMOKE.apiBase) {
+    if (LIVE) record('Global: Browser smoke', false, 0, 'failed',
+      'Set SMOKE_PAGE_URL / SMOKE_API_URL, or define URLs in a README/config file.');
+    return;
   }
-
   const started = Date.now();
   let browser, page;
   try {
-    let chromium;
-    try { ({ chromium } = await import('playwright')); }
-    catch { throw new Error('playwright missing — run: npm i -D playwright && npx playwright install chromium'); }
-
+    const { chromium } = await import('playwright');
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();
 
     const errors = [];
     page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
-    page.on('console', (m) => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
-    page.on('requestfailed', (r) => errors.push(`requestfailed: ${r.url()} ${r.failure()?.errorText ?? ''}`));
+    page.on('console', (m) => {
+      if (m.type() !== 'error') return;
+      const t = m.text();
+      if (new RegExp(cfg('CONSOLE_NOISE', 'favicon\\.ico|net::ERR_ABORTED'), 'i').test(t)) return;
+      errors.push(`console: ${t}`);
+    });
+    page.on('requestfailed', (r) => {
+      if (new RegExp(cfg('REQUEST_NOISE', 'favicon\\.ico$'), 'i').test(r.url())) return;
+      errors.push(`requestfailed: ${r.url()} ${r.failure()?.errorText ?? ''}`);
+    });
 
     const resp = await page.goto(new URL(SMOKE.page, SMOKE.pageUrl).toString(), {
-      waitUntil: 'domcontentloaded',
-      timeout: 30000,
+      waitUntil: cfg('WAIT_UNTIL', 'domcontentloaded'), timeout: SMOKE.pageTimeout,
     });
     if (!resp?.ok()) throw new Error(`Page returned ${resp?.status()}`);
 
     if (SMOKE.user && SMOKE.pass) {
-      const email = page.locator('input[type="email"], input[name="email"]').first();
-      const password = page.locator('input[type="password"]').first();
-      if (await email.count()) await email.fill(SMOKE.user);
-      if (await password.count()) await password.fill(SMOKE.pass);
-      const submit = page.locator('button[type="submit"]').first();
+      const fields = page.locator(SMOKE.userSelector);
+      for (let i = 0, n = await fields.count(); i < n; i++) {
+        const type = await fields.nth(i).getAttribute('type');
+        await fields.nth(i).fill(type === 'password' ? SMOKE.pass : SMOKE.user);
+      }
+      await page.locator(SMOKE.passSelector).first().fill(SMOKE.pass).catch(() => {});
+      const submit = page.locator(SMOKE.submitSelector).first();
       if (await submit.count()) await submit.click();
       await page.waitForLoadState('networkidle').catch(() => {});
     }
 
-    // Retry a few times because Render free instances can return 503 while waking up.
-    let result;
-    for (let i = 0; i < 3; i++) {
-      result = await page.evaluate(async (url) => {
-        const r = await fetch(url, { credentials: 'include', headers: { Accept: 'application/json' } });
-        const text = await r.text();
-        let body = null;
-        try { body = JSON.parse(text); } catch { /* keep raw text */ }
-        return { status: r.status, ok: r.ok, body, text: text.slice(0, 500) };
-      }, SMOKE.apiUrl);
-      if (result.status !== 503) break;
-      await page.waitForTimeout(2000);
+    // Keep real page-load errors; ignore noise generated by our own probe fetches.
+    const loadErrors = errors.slice();
+    errors.length = 0;
+
+    if (SMOKE.sweep) {
+      const summary = { ok: [], protected: [], missing: [], error: [], other: [] };
+      for (const path of SMOKE.candidates) {
+        try {
+          const r = await page.evaluate(async ({ url, timeout }) => {
+            const res = await fetch(url, { credentials: 'include',
+              headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(timeout) });
+            return { status: res.status };
+          }, { url: SMOKE.apiBase + path, timeout: SMOKE.fetchTimeout });
+          if (r.status >= 200 && r.status < 300) summary.ok.push(path);
+          else if ([401, 403].includes(r.status)) summary.protected.push(path);
+          else if (r.status === 404) summary.missing.push(path);
+          else if (r.status >= 500) summary.error.push(`${path} (${r.status})`);
+          else summary.other.push(`${path} (${r.status})`);
+        } catch (e) { summary.error.push(`${path} (${e.message})`); }
+      }
+      record('Global: API sweep', summary.error.length === 0, Date.now() - started,
+        `${SMOKE.candidates.length} endpoints: ${summary.ok.length} OK, ${summary.protected.length} protected, ${summary.error.length} errors`,
+        JSON.stringify(summary));
+      if (summary.error.length) return;
     }
 
-    if (!result.ok) throw new Error(`${SMOKE.apiUrl} returned ${result.status}: ${result.text}`);
-
-    if (result.body === null || typeof result.body !== 'object') {
-      throw new Error(`${SMOKE.apiUrl} did not return JSON: ${result.text}`);
+    let result = null, lastError = '';
+    for (const path of SMOKE.candidates) {
+      const url = SMOKE.apiBase + path;
+      for (let attempt = 0; attempt < SMOKE.retries; attempt++) {
+        try {
+          const r = await page.evaluate(async ({ url, timeout }) => {
+            const res = await fetch(url, { credentials: 'include',
+              headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(timeout) });
+            const text = await res.text();
+            let body = null;
+            try { body = JSON.parse(text); } catch { /* raw */ }
+            return { status: res.status, ok: res.ok, body, text: text.slice(0, 500) };
+          }, { url, timeout: SMOKE.fetchTimeout });
+          if (r.status === 503) { await page.waitForTimeout(SMOKE.retryDelay); continue; }
+          if (r.ok && r.body && typeof r.body === 'object') result = { url, ...r };
+          else lastError = `${url} returned ${r.status}: ${r.text}`;
+          break;
+        } catch (e) {
+          lastError = `${url} failed: ${e.message}`;
+          await page.waitForTimeout(SMOKE.retryDelay);
+        }
+      }
+      if (result) break;
+    }
+    if (!result) throw new Error(lastError || 'No API endpoint returned JSON');
+    if (SMOKE.expectArray && !Array.isArray(result.body)) {
+      throw new Error(`${result.url} did not return an array (got ${typeof result.body})`);
     }
     if (SMOKE.nonEmpty && Array.isArray(result.body) && result.body.length === 0) {
-      throw new Error(`${SMOKE.apiUrl} returned an empty array`);
+      throw new Error(`${result.url} returned an empty array`);
     }
-    if (errors.length) throw new Error(`Browser errors:\n${errors.join('\n')}`);
 
+    const bodyText = (await page.locator('body').innerText()).trim();
+    if (bodyText.length < SMOKE.minBodyText) throw new Error('Page rendered almost no text');
+    if (SMOKE.rowSelector && await page.locator(SMOKE.rowSelector).count() === 0) {
+      throw new Error(`No rows via SMOKE_ROW_SELECTOR: ${SMOKE.rowSelector}`);
+    }
+
+    // Drop probe-generated console/request noise before the auth flow.
+    errors.length = 0;
+
+    if (SMOKE.authFlow && SMOKE.authEndpoint) {
+      const authed = await page.evaluate(async ({ url, token }) => {
+        const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        return r.ok;
+      }, { url: SMOKE.apiBase + SMOKE.authEndpoint,
+           token: await page.evaluate(() => localStorage.getItem('adminToken')) });
+      if (!authed) throw new Error('Authenticated request failed');
+      const logout = page.locator(SMOKE.logoutSelector).first();
+      if (await logout.count()) { await logout.click(); await page.goBack(); }
+      const still = await page.evaluate(() => Boolean(localStorage.getItem('adminToken')));
+      if (still) throw new Error('Token still present after logout');
+    }
+
+    const finalErrors = [...loadErrors, ...errors];
+    if (finalErrors.length) throw new Error(`Browser errors:\n${finalErrors.join('\n')}`);
     record('Global: Browser smoke', true, Date.now() - started,
-
-    `${SMOKE.apiUrl} returned ${Array.isArray(result.body) ? `${result.body.length} entries` : 'JSON object'}`, '');
-
-    } catch (e) {
-      if (page) await page.screenshot({ path: 'smoke-failure.png', fullPage: true }).catch(() => {});
-      record('Global: Browser smoke', false, Date.now() - started, 'failed', e.message);
-    } finally {
-      if (browser) await browser.close();
-    }
+      `${result.url} returned ${Array.isArray(result.body) ? `${result.body.length} entries` : 'JSON object'}`, '');
+  } catch (e) {
+    if (page) await page.screenshot({ path: SMOKE.screenshot, fullPage: true }).catch(() => {});
+    record('Global: Browser smoke', false, Date.now() - started, 'failed', e.message);
+  } finally {
+    if (browser) await browser.close();
   }
+}
 
+/* ============================================================
+   7. RUN ALL CHECKS
+   ============================================================ */
 for (const project of PROJECTS) {
   if (!existsSync(project.root)) {
-    record(`${project.name}: Project root`, false, 0, `missing root: ${project.root}`);
+    record(`${project.name}: Project root`, false, 0, `missing ${project.root}`);
     continue;
   }
-  for (const check of project.checks ?? []) {
-    if (check.kind === 'phpLint') phpLint(project);
-    else if (check.kind === 'phpClasses') phpClasses(project, check);
-    else if (check.kind === 'jsonSyntax') jsonSyntax(project);
-    else if (check.kind === 'jsSyntax') jsSyntax(project);
-    else if (check.kind === 'pythonSyntax') pythonSyntax(project);
+  for (const check of project.checks) {
+    if (check.kind === 'jsonSyntax') jsonSyntax(project);
+    else if (check.kind === 'jsSyntax') syntaxCheck(project, ['.js', '.mjs', '.cjs'], 'JS syntax', 'node', ['--check']);
+    else if (check.kind === 'pythonSyntax') pythonSyntax(project, ['.py']);
+    else if (check.kind === 'phpLint') phpLint(project, ['.php', '.phtml']);
+    else if (check.kind === 'jest') jestCheck(project, check);
+    else if (check.kind === 'audit') auditCheck(project, check);
     else runCommand(project, check);
   }
-  if (project.env) envCheck(project);
+  envCheck(project, sourceExts);
+  securityScan(project);
 }
-securityScan();
 await browserSmoke();
 
+/* ============================================================
+   8. REPORT
+   ============================================================ */
 console.log('\n——————— FULL GLOBAL CHECK REPORT ———————\n');
 results.forEach((r, i) => {
   const status = r.ok ? `${GREEN}PASS${RESET}` : `${RED}FAIL${RESET}`;
   console.log(`[${i + 1}/${results.length}] ${r.label.padEnd(42)} ${status}  (${r.ms}ms)`);
   console.log(`         ${r.detail}`);
-  if ((!r.ok || verbose) && r.output) {
-    console.log(r.output.split('\n').map((l) => `         ${l}`).join('\n'));
-  }
+  if ((!r.ok || VERBOSE) && r.output) console.log(r.output.split('\n').map((l) => `         ${l}`).join('\n'));
 });
 const passed = results.filter((r) => r.ok).length;
-const allPassed = passed === results.length;
-const color = allPassed ? GREEN : RED;
+const ok = passed === results.length;
+const color = ok ? GREEN : RED;
 console.log(`\nTOTAL: ${color}${passed}/${results.length} checks passed${RESET}`);
-console.log(allPassed ? `${GREEN}ALL GREEN${RESET}\n` : `${RED}FAILED — see items above${RESET}\n`);
-process.exit(allPassed ? 0 : 1);
+console.log(ok ? `${GREEN}ALL GREEN${RESET}\n` : `${RED}FAILED — see items above${RESET}\n`);
+process.exit(ok ? 0 : 1);

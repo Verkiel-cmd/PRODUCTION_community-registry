@@ -868,13 +868,32 @@ And the HTML section header change on line 11:
 
 
         function checkAuth() {
-        if (!localStorage.getItem('adminToken')) {
-                window.location.href = 'admin.html';
-            }
+        const token = localStorage.getItem('adminToken');
+        let expired = false;
+        if (token) {
+          try {
+            const payload = JSON.parse(
+              atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))
+            );
+            expired = payload.exp && Date.now() >= payload.exp * 1000;
+          } catch { expired = true; }
         }
-
-        checkAuth();                                    // on first load
-        window.addEventListener('pageshow', checkAuth);
+        if (!token || expired) {
+          localStorage.removeItem('adminToken');
+          document.getElementById('adminBoard').style.display = 'none';
+          for (const id of ['adminTableBody', 'removedTableBody']) {
+            document.getElementById(id)?.replaceChildren();
+          }
+          window.location.replace('admin.html');
+        }
+      }
+      checkAuth();
+      window.addEventListener('pageshow', (e) => { if (e.persisted) checkAuth(); });
+      window.addEventListener('pagehide', () => {
+        for (const id of ['adminTableBody', 'removedTableBody']) {
+          document.getElementById(id)?.replaceChildren();
+        }
+      });
 
 
       async function loadEntriesFromServer() {
@@ -888,6 +907,55 @@ And the HTML section header change on line 11:
         }
         renderAdminTable();
       }
+
+          tbody.addEventListener('click', (evt) => {
+      const btn = evt.target.closest('button');
+      if(!btn) return;
+      const tr = btn.closest('tr');
+      if(!tr) return;
+      const ref = tr.dataset.ref;
+      if(btn.classList.contains('action-btn')){
+        updateRequestStatusOnServer(ref, btn.dataset.status);
+      }else if(btn.classList.contains('apply-status')){
+        const select = tr.querySelector('.status-select');
+        if(select){
+          updateRequestStatusOnServer(ref, select.value);
+        }
+      }else if(btn.classList.contains('delete-btn')){
+        const reason = prompt(`Why are you removing request ${ref}? This will be shown to the requester.`);
+        if(reason === null) return;
+        if(reason.trim() === ''){
+          alert('Please enter a reason before removing.');
+          return;
+        }
+        deleteRequest(ref, reason.trim());
+        updateRequestStatusOnServer(ref, 'removed', reason.trim());
+      }
+      }); 
+
+    // Event delegation for the removed records table — handles Save Note clicks
+    removedTbody.addEventListener('click', (evt) => {
+      const btn = evt.target.closest('.save-note-btn');
+      if (!btn) return;
+      const ref = btn.dataset.ref;
+      const input = removedTbody.querySelector(`.note-input[data-ref="${ref}"]`);
+      if (!input) return;
+      const newNote = input.value;
+      updateNoteOnServer(ref, newNote);
+    });
+    window.addEventListener('DOMContentLoaded', loadEntriesFromServer);
+
+    function logout() {
+      localStorage.removeItem('adminToken');
+      sessionStorage.clear();
+      const board = document.getElementById('adminBoard');
+      if (board) board.style.display = 'none';
+      for (const id of ['adminTableBody', 'removedTableBody']) {
+        document.getElementById(id)?.replaceChildren();
+      }
+      window.location.replace('admin.html');
+    }
+
 
 
       function renderAdminTable(){
@@ -1073,49 +1141,6 @@ And the HTML section header change on line 11:
 //
 //   4. You now know WHICH entry and WHAT action → send to server.
 // ============================================================
-
-    tbody.addEventListener('click', (evt) => {
-      const btn = evt.target.closest('button');
-      if(!btn) return;
-      const tr = btn.closest('tr');
-      if(!tr) return;
-      const ref = tr.dataset.ref;
-      if(btn.classList.contains('action-btn')){
-        updateRequestStatusOnServer(ref, btn.dataset.status);
-      }else if(btn.classList.contains('apply-status')){
-        const select = tr.querySelector('.status-select');
-        if(select){
-          updateRequestStatusOnServer(ref, select.value);
-        }
-      }else if(btn.classList.contains('delete-btn')){
-        const reason = prompt(`Why are you removing request ${ref}? This will be shown to the requester.`);
-        if(reason === null) return;
-        if(reason.trim() === ''){
-          alert('Please enter a reason before removing.');
-          return;
-        }
-        deleteRequest(ref, reason.trim());
-        updateRequestStatusOnServer(ref, 'removed', reason.trim());
-      }
-      }); 
-
-    // Event delegation for the removed records table — handles Save Note clicks
-    removedTbody.addEventListener('click', (evt) => {
-      const btn = evt.target.closest('.save-note-btn');
-      if (!btn) return;
-      const ref = btn.dataset.ref;
-      const input = removedTbody.querySelector(`.note-input[data-ref="${ref}"]`);
-      if (!input) return;
-      const newNote = input.value;
-      updateNoteOnServer(ref, newNote);
-    });
-    loadEntriesFromServer();
-
-    function logout() {
-    localStorage.removeItem('adminToken');
-    window.location.href = 'admin.html';  // ← back to login
-}
-
 
 
 

@@ -20,6 +20,15 @@ const DB_URL = process.env.ATLAS_URL;
 mongoose.connect(DB_URL);
 const conn = mongoose.connection;
 
+app.use((req, res, next) => {
+  if (/^\/(dashboard|admin)\.html$/.test(req.path)) {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.set('Pragma', 'no-cache');
+    res.set('Expires', '0');
+  }
+  next();
+});
+
 app.use(express.static('public'));
 app.use(express.json());
 
