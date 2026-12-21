@@ -73,10 +73,10 @@ const DEFAULT_LANGUAGES = {
     markers: ['package.json'],
     exts: ['.js', '.mjs', '.cjs', '.ts', '.tsx'],
     checks: [
-      { label: 'Lint', cmd: 'npm', args: ['run', 'lint'], when: 'script:lint' },
-      { label: 'Jest', cmd: 'npm', args: ['run', 'test'], when: 'script:test', kind: 'jest' },
-      { label: 'Build', cmd: 'npm', args: ['run', 'build'], when: 'script:build' },
-      { label: 'Dependency audit', cmd: 'npm', args: ['audit', '--omit=dev', '--audit-level=high', '--json'], kind: 'audit' },
+      { label: 'Lint', cmd: 'npm', args: ['run', 'lint'], when: ['script:lint', 'dir:node_modules'] },
+      { label: 'Jest', cmd: 'npm', args: ['run', 'test'], when: ['script:test', 'dir:node_modules'], kind: 'jest' },
+      { label: 'Build', cmd: 'npm', args: ['run', 'build'], when: ['script:build', 'dir:node_modules'] },
+      { label: 'Dependency audit', cmd: 'npm', args: ['audit', '--omit=dev', '--audit-level=high', '--json'], when: 'file:package-lock.json', kind: 'audit' },
     ],
   },
   php: {
@@ -84,8 +84,8 @@ const DEFAULT_LANGUAGES = {
     exts: ['.php', '.phtml'],
     checks: [
       { label: 'PHP syntax', kind: 'phpLint' },
-      { label: 'Composer audit', cmd: 'composer', args: ['audit', '--locked', '--format=json'], when: 'file:composer.lock', kind: 'audit' },
-      { label: 'PHPUnit', cmd: 'vendor/bin/phpunit', args: ['--testdox'], when: 'file:phpunit.xml' },
+      { label: 'Composer audit', cmd: 'composer', args: ['audit', '--locked', '--format=json'], when: ['file:composer.lock', 'tool:composer'], kind: 'audit' },
+      { label: 'PHPUnit', cmd: 'php', args: ['vendor/bin/phpunit', '--testdox'], when: ['file:phpunit.xml', 'file:vendor/bin/phpunit'] },
     ],
   },
   python: {
@@ -93,8 +93,8 @@ const DEFAULT_LANGUAGES = {
     exts: ['.py'],
     checks: [
       { label: 'Python syntax', kind: 'pythonSyntax' },
-      { label: 'Pytest', cmd: 'pytest', args: ['-q'] },
-      { label: 'Pip audit', cmd: 'pip-audit', args: [], when: 'file:requirements.txt', kind: 'audit' },
+      { label: 'Pytest', cmd: 'pytest', args: ['-q'], when: 'tool:pytest' },
+      { label: 'Pip audit', cmd: 'pip-audit', args: [], when: ['file:requirements.txt', 'tool:pip-audit'], kind: 'audit' },
     ],
   },
   go: {
@@ -143,6 +143,7 @@ const DEFAULT_IGNORE_DIRS = [
   'node_modules', 'vendor', 'dist', 'build', 'out', 'coverage', '.git', '.github',
   '.vscode', '.idea', 'storage', 'bootstrap', 'tmp', 'temp', 'cache',
   '__pycache__', '.venv', 'venv', 'target', 'bin', 'obj', 'Scripts', 'logs',
+  '.messenger-profile',
 ];
 const IGNORE_DIRS = new Set([...DEFAULT_IGNORE_DIRS, ...parseList(cfg('IGNORE_DIRS', ''))]);
 const BINARY_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.pdf', '.woff', '.woff2', '.ttf', '.zip']);
@@ -206,17 +207,28 @@ function wildcard(pattern, name) {
   return new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$').test(name);
 }
 
+function commandExists(cmd) {
+  const finder = process.platform === 'win32' ? 'where' : 'which';
+  const r = spawnSync(finder, [cmd], { encoding: 'utf8', shell: false });
+  return r.status === 0;
+}
+
 function checkWhen(root, when) {
   if (!when) return true;
-  const i = when.indexOf(':');
-  const kind = when.slice(0, i);
-  const value = when.slice(i + 1);
-  if (kind === 'script') return Boolean(readJson(join(root, 'package.json'))?.scripts?.[value]);
-  if (kind === 'file') return existsSync(join(root, value));
-  if (kind === 'glob') {
-    try { return readdirSync(root).some((f) => wildcard(value, f)); } catch { return false; }
-  }
-  return true;
+  const conditions = Array.isArray(when) ? when : [when];
+  return conditions.every((w) => {
+    const i = w.indexOf(':');
+    const kind = w.slice(0, i);
+    const value = w.slice(i + 1);
+    if (kind === 'script') return Boolean(readJson(join(root, 'package.json'))?.scripts?.[value]);
+    if (kind === 'file') return existsSync(join(root, value));
+    if (kind === 'dir') return existsSync(join(root, value));
+    if (kind === 'tool') return commandExists(value);
+    if (kind === 'glob') {
+      try { return readdirSync(root).some((f) => wildcard(value, f)); } catch { return false; }
+    }
+    return true;
+  });
 }
 
 function detectLanguages(root) {
@@ -280,14 +292,14 @@ function auditCheck(project, check) {
   const res = spawnSync(check.cmd, check.args ?? [], spawnOpts(project.root));
   let data = null;
   try { data = JSON.parse(res.stdout.slice(res.stdout.indexOf('{'))); } catch { /* ignore */ }
-  const vulns = data?.metadata?.vulnerabilities || data?.vulnerabilities || {};
-  const high = Object.entries(vulns).filter(([, v]) =>
-    typeof v === 'object' && ['high', 'critical'].includes(v.severity));
+  const perPkg = data?.vulnerabilities ?? {};
+  const counts = data?.metadata?.vulnerabilities ?? {};
+  const high = Object.entries(perPkg).filter(([, v]) => v && ['high', 'critical'].includes(v.severity));
   const strict = cfg('AUDIT_STRICT', '1') === '1';
   const ok = strict ? (res.status === 0 && high.length === 0) : true;
   record(`${project.name}: ${check.label}`, ok, Date.now() - started,
     high.length ? `${high.length} high/critical: ${high.map(([k]) => k).join(', ')}${strict ? '' : ' (advisory)'}`
-      : `${Object.keys(vulns).length} vulnerabilities (0 high/critical)`,
+      : `${counts.total ?? 0} vulnerabilities (0 high/critical)`,
     `${res.stdout || ''}${res.stderr || ''}`);
 }
 
@@ -306,10 +318,10 @@ function phpLint(project, exts) {
 function pythonSyntax(project, exts) {
   const files = walkFiles(project.root, exts);
   const failed = [];
-  const code = 'import ast,sys; ast.parse(open(sys.argv[1],encoding="utf-8").read())';
+  const code = "import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read())";
   for (const f of files) {
     if (f.error) { failed.push(f.error); continue; }
-    const r = spawnSync('python', ['-c', code, f.path], spawnOpts(project.root));
+    const r = spawnSync('python', ['-c', code, f.path], { ...spawnOpts(project.root), shell: false });
     if (r.status !== 0) failed.push(`${relative(project.root, f.path)}: ${r.stderr.trim()}`);
   }
   record(`${project.name}: Python syntax`, failed.length === 0, 0,
@@ -480,7 +492,7 @@ const PROJECTS = (() => {
       }
     }
     if (['.js', '.mjs', '.cjs'].some((e) => extSet.has(e))) checks.push({ label: 'JS syntax', kind: 'jsSyntax' });
-    if (extSet.has('.py')) checks.push({ label: 'Python syntax', kind: 'pythonSyntax' });
+    // Python syntax is already declared in the python language profile.
     if (extSet.has('.php') || extSet.has('.phtml')) checks.push({ label: 'PHP syntax', kind: 'phpLint' });
     checks.push({ label: 'JSON integrity', kind: 'jsonSyntax' });
     out.push({ name: basename(root), root, checks, languages });
