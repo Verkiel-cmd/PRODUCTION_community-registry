@@ -240,12 +240,17 @@ function runCommand(project, check) {
 
 function jestCheck(project, check) {
   const started = Date.now();
-  const res = spawnSync(check.cmd, [...(check.args ?? []), '--', '--json', '--silent'], spawnOpts(project.root));
+  const pkg = readJson(join(project.root, 'package.json'));
+  const usesVitest = /vitest/i.test(`${check.cmd} ${(check.args ?? []).join(' ')} ${pkg?.scripts?.test ?? ''}`);
+  const reporterArgs = usesVitest
+    ? ['--', '--reporter=json', '--silent']
+    : ['--', '--json', '--silent'];
+  const res = spawnSync(check.cmd, [...(check.args ?? []), ...reporterArgs], spawnOpts(project.root));
   let data = null;
   try { data = JSON.parse(res.stdout.slice(res.stdout.indexOf('{'))); } catch { /* ignore */ }
   const passing = data?.numPassedTests ?? 0;
   const asserts = (data?.testResults ?? []).flatMap((t) => t.assertionResults ?? [])
-    .reduce((n, a) => n + (a.numPassingAsserts ?? 0), 0);
+    .reduce((n, a) => n + (a.numPassingAsserts ?? (a.status === 'passed' ? 1 : 0)), 0);
   const strictAsserts = cfg('JEST_ASSERT_STRICT', '1') === '1';
   const ok = res.status === 0 && passing > 0 && (data?.numFailedTests ?? 0) === 0
     && (!strictAsserts || asserts > 0);
@@ -416,8 +421,8 @@ function discoverLiveUrls(sourceExts) {
   const demoRe = new RegExp(cfg('DEMO_PATTERN', 'live\\s+demo[\\s\\S]{0,200}?\\((https?:\\/\\/[^)]+)\\)'), 'i');
   const apiHosts = new RegExp(cfg('API_HOST_PATTERN', 'onrender\\.com|railway\\.app|fly\\.dev|herokuapp\\.com|azurewebsites\\.net'), 'i');
   const pageHosts = new RegExp(cfg('PAGE_HOST_PATTERN', 'netlify\\.app|vercel\\.app|pages\\.dev|github\\.io|firebaseapp\\.com'), 'i');
-  const api = text.match(apiRe)?.[1] || urls.find((u) => apiHosts.test(u)) || '';
-  const page = text.match(demoRe)?.[1] || urls.find((u) => pageHosts.test(u)) || '';
+  const api  = cleanUrl(text.match(apiRe)?.[1] || '') || urls.find((u) => apiHosts.test(u)) || '';
+  const page = cleanUrl(text.match(demoRe)?.[1] || '') || urls.find((u) => pageHosts.test(u)) || '';
   return { page, apiBase: api.replace(/\/+$/, '') };
 }
 
@@ -473,15 +478,28 @@ const PROJECTS = (() => {
 /* ============================================================
    6. BROWSER SMOKE + AUTH FLOW
    ============================================================ */
-const smokeEnv = { ...readEnv(join(PROJECT_ROOT, '.env')), ...process.env };
+const envFile = ['.env.production', '.env', '.env.example'].find((f) =>
+  existsSync(join(PROJECT_ROOT, f)));
+const smokeEnv = { ...readEnv(join(PROJECT_ROOT, envFile || '.env')), ...process.env };
+
+const cleanUrl = (u) => String(u).replace(/[`.,;]+$/, '').replace(/\/+$/, '');
+const rawApi  = smokeEnv.SMOKE_API_URL || smokeEnv.API_URL || smokeEnv.VITE_API_URL || '';
+const rawPage = smokeEnv.SMOKE_PAGE_URL || smokeEnv.FRONTEND_URL || '';
+
 const liveUrls = discoverLiveUrls(sourceExts);
 const DEFAULT_CANDIDATES = parseList(cfg('API_PATHS',
   '/api/health,/health,/healthz,/api/healthz,/ping,/ready,/status,/api/up,/up,/api/entries,/api/stats,/api/csrf-token,/csrf-token'), []);
 
+const apiBase = cleanUrl(rawApi || liveUrls.apiBase);
+const pageUrl = cleanUrl(rawPage || liveUrls.page);
+const apiHasPath = (() => {
+  try { return new URL(apiBase).pathname.replace(/\/+$/, '') !== ''; } catch { return false; }
+})();
+
 const SMOKE = {
-  pageUrl: smokeEnv.SMOKE_PAGE_URL || liveUrls.page || '',
-  apiBase: (smokeEnv.SMOKE_API_URL || liveUrls.apiBase || '').replace(/\/+$/, ''),
-  candidates: smokeEnv.SMOKE_API_URL ? [''] : [...new Set([
+  pageUrl,
+  apiBase,
+  candidates: rawApi && apiHasPath ? [''] : [...new Set([
     ...parseList(smokeEnv.SMOKE_API_PATH || '', []),
     ...parseList(smokeEnv.SMOKE_API_PATHS || '', []),
     ...DEFAULT_CANDIDATES,
@@ -507,6 +525,23 @@ const SMOKE = {
   minBodyText: Number(cfg('MIN_BODY_TEXT', 50)),
   screenshot: cfg('SCREENSHOT', 'smoke-failure.png'),
 };
+
+async function probeFromNode(url) {
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(SMOKE.fetchTimeout),
+      redirect: 'manual',
+    });
+    const text = (await res.text()).replace(/\s+/g, ' ').trim().slice(0, 240);
+    const challenge = /just a moment|attention required|cf-browser-verification|access denied/i.test(text)
+      ? ' (bot/rate-limit challenge)' : '';
+    const mitigated = res.headers.get('cf-mitigated') ? ' [cf-mitigated]' : '';
+    return `HTTP ${res.status} ${res.statusText}${mitigated}${text ? ` :: ${text}` : ''}${challenge}`;
+  } catch (e) {
+    return `fetch failed: ${e.message}`;
+  }
+}
 
 async function browserSmoke() {
   if (!SMOKE.pageUrl || !SMOKE.apiBase) {
@@ -601,7 +636,11 @@ async function browserSmoke() {
       }
       if (result) break;
     }
-    if (!result) throw new Error(lastError || 'No API endpoint returned JSON');
+    if (!result) {
+      const probeUrl = SMOKE.apiBase + (SMOKE.candidates[0] || '');
+      const diag = await probeFromNode(probeUrl);
+      throw new Error(`${lastError || 'No API endpoint returned JSON'}\n  node-side probe of ${probeUrl}: ${diag}`);
+    }
     if (SMOKE.expectArray && !Array.isArray(result.body)) {
       throw new Error(`${result.url} did not return an array (got ${typeof result.body})`);
     }
