@@ -23,9 +23,22 @@ function findProjectRoot(start) {
   return start;
 }
 
+function findWorkspaceRoot(projectRoot) {
+  const parent = dirname(projectRoot);
+  if (parent === projectRoot) return projectRoot;
+  let projects = 0;
+  try {
+    for (const e of readdirSync(parent, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.name.startsWith('.') || e.name === 'node_modules') continue;
+      if (existsSync(join(parent, e.name, 'package.json'))) projects++;
+    }
+  } catch { return projectRoot; }
+  return projects > 1 ? parent : projectRoot;
+}
+
 const HERE = resolve(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(process.env.SMOKE_PROJECT_ROOT || findProjectRoot(dirname(HERE)));
-const WORKSPACE_ROOT = resolve(process.env.SMOKE_WORKSPACE_ROOT || PROJECT_ROOT);
+const WORKSPACE_ROOT = resolve(process.env.SMOKE_WORKSPACE_ROOT || findWorkspaceRoot(PROJECT_ROOT));
 const CONFIG_FILE = process.env.SMOKE_CONFIG || join(PROJECT_ROOT, '.smoke.json');
 
 let fileConfig = {};
