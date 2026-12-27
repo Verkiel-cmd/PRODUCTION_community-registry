@@ -60,6 +60,50 @@ The **licensor** is the individual or entity offering these terms, and the **sof
 
 **Use** means anything you do with the software requiring one of your licenses.
 
+# Community Service Registry
+
+## Table of Contents
+1. Overview
+2. Usage & Scope
+3. What It Does
+4. Architecture
+5. Technology Stack
+6. Deployment & Verification
+7. Related Repositories
+8. Maintainer
+9. License
+
+## 1. Overview
+Full-stack service and infrastructure request tracking application for community/barangay workflows.
+
+## 2. Usage & Scope
+Source-available portfolio/demonstration repository under PolyForm Strict License 1.0.0 (`LICENSE.md`). Non-commercial use only; no unauthorized redistribution or derivatives.
+
+## 3. What It Does
+- Tracks service and structural/infrastructure requests.
+- Supports authentication and structured record management.
+
+## 4. Architecture
+- Server & Auth: `server.js` and `Auth_section/`.
+- Data & UI: `models/`, `public/`, ESLint, and `index.test.js`.
+
+## 5. Technology Stack
+- Languages: JavaScript, HTML, CSS
+- Tooling: ESLint, GitHub Actions
+- Hosting Targets: Netlify, Render, MongoDB
+
+## 6. Deployment & Verification
+- Target deployment: `community-registry.netlify.app`
+- Local check: install dependencies, set DB/auth/CORS/CSRF env vars, and run `index.test.js` + lint.
+
+## 7. Related Repositories
+- Standalone full-stack repository (no separate frontend/backend split repo listed).
+
+## 8. Maintainer
+Verkiel-cmd — https://github.com/Verkiel-cmd
+
+## 9. License
+PolyForm Strict License 1.0.0 (see `LICENSE.md`).
 
 ---
 
