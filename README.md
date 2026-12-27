@@ -63,15 +63,15 @@ The **licensor** is the individual or entity offering these terms, and the **sof
 # Community Service Registry
 
 ## Table of Contents
-1. Overview
-2. Usage & Scope
-3. What It Does
-4. Architecture
-5. Technology Stack
-6. Deployment & Verification
-7. Related Repositories
-8. Maintainer
-9. License
+1. [Overview](#1-overview)
+2. [Usage & Scope](#2-usage--scope)
+3. [What It Does](#3-what-it-does)
+4. [Architecture](#4-architecture)
+5. [Technology Stack](#5-technology-stack)
+6. [Deployment & Verification](#6-deployment--verification)
+7. [Related Repositories](#7-related-repositories)
+8. [Maintainer](#8-maintainer)
+9. [License](#9-license)
 
 ## 1. Overview
 Full-stack service and infrastructure request tracking application for community/barangay workflows.
